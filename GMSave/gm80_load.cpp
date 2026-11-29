@@ -3610,8 +3610,6 @@ bool gm80_load_project(void* gm_base, const std::wstring& wpath)
         gm_log("Load: SEH exception 0x%X", GetExceptionCode());
         ok = false;
     }
-    // 阶段标记只在加载进行中有效：留着会让空闲时的挂死取证指向已经结束的步骤。
-    mm_audit::note_stage("idle");
     return ok;
 }
 
@@ -3781,7 +3779,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm_log("Load: triggers done");
 
     // 5. Load sounds
-    mm_audit::note_stage("load:sounds");
     gm_log("Loading sounds...");
     { GmPerfSpan _pf("load.sounds");
     load_assets_simple("sounds", load_sound, find_res("sounds"), root); }
@@ -3789,7 +3786,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm80_progress_step(10);
 
     // 6. Load sprites
-    mm_audit::note_stage("load:sprites");
     gm_log("Loading sprites...");
     { GmPerfSpan _pf("load.sprites");
     load_assets_simple("sprites", load_sprite_obj, find_res("sprites"), root); }
@@ -3811,7 +3807,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm80_progress_step(40);
 
     // 9. Load scripts
-    mm_audit::note_stage("load:scripts");
     gm_log("Loading scripts...");
     { GmPerfSpan _pf("load.scripts");
     load_assets_simple("scripts", load_script, find_res("scripts"), root); }
@@ -3843,7 +3838,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     g_action_names.fonts = load_names(root / "fonts" / "index.yyd");
     g_action_names.timelines = load_names(root / "timelines" / "index.yyd");
 
-    mm_audit::note_stage("load:objects");
     gm_log("Loading objects...");
     {
         GmPerfSpan _pf("load.objects");
@@ -3856,7 +3850,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm80_progress_step(70);
 
     // 12. Load rooms (needs object + background name context)
-    mm_audit::note_stage("load:rooms");
     gm_log("Loading rooms...");
     {
         GmPerfSpan _pf("load.rooms");
@@ -3869,7 +3862,6 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm80_progress_step(80);
 
     // 13. Resource tree (tree.yyd per type) — needed for the IDE to display assets
-    mm_audit::note_stage("load:trees");
     gm_log("Loading resource trees...");
     {
         GmPerfSpan _pf("load.trees");
