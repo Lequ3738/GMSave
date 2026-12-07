@@ -2751,6 +2751,16 @@ static void obj_add_event(void* obj, int evType, int evIndex, void* ev)
         dst[i] = arr[i];
     for (uint32_t i = len; i < newLen; i++)
         dst[i] = (i == (uint32_t)evIndex) ? ev : make_event();
+    // Sections arrive in file order, so a higher index can materialise the
+    // array first while a later section still carries a lower index: that
+    // slot already holds a gap placeholder and the fill loop above never
+    // touches it. Overwrite it, or the event is silently lost.
+    if ((uint32_t)evIndex < len)
+    {
+        dst[evIndex] = ev;
+        gm_log("obj_add_event: type %d index %d takes a pre-created slot",
+            evType, evIndex);
+    }
     set_obj_ptr(obj, off, dst);
 }
 
