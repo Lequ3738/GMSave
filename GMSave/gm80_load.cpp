@@ -6,6 +6,8 @@
 #include "project_watcher.h"
 #include "gm_log.h"
 #include "gm80_diag.h"
+#include "gm80_ext_project.h"
+#include "gm80_ext_sync.h"
 #include "mm_audit.h"
 #include "i18n.h"
 #include <fstream>
@@ -3754,6 +3756,20 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     gm_log("Load: settings done");
     { GmPerfSpan _pf("load.gameinfo_ext"); load_gameinfo(root); load_extensions(root); }
     gm_log("Load: extensions done");
+    // Bring extensions\ in step with extensions.txt BEFORE overlaying: a name
+    // the list has but the directory lacks (edited outside the IDE, or a fresh
+    // clone that never shipped the packages) is imported here, so the overlay
+    // that follows finds a complete shelf. Removal is deliberately not part of
+    // the load path — deleting files on open would be a surprise side effect;
+    // the save path owns that.
+    { GmPerfSpan _pf("load.ext_import");
+      gm80_ext_import(root.wstring(), g_load_quiet); }
+    // Overlay the project's own packages AFTER load_extensions: that pass
+    // clears every flag and then enables what extensions.txt lists, so a
+    // package layered earlier would be switched off again. Project packages
+    // are re-enabled by the overlay itself.
+    { GmPerfSpan _pf("load.ext_overlay");
+      gm80_ext_project_overlay(root.wstring(), g_load_quiet); }
     { GmPerfSpan _pf("load.datafiles"); load_included_files(root); }
     gm_log("Load: included files done");
 

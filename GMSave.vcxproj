@@ -75,6 +75,8 @@
     <ClInclude Include="GMSave\gm80_save.h" />
     <ClInclude Include="GMSave\gm_log.h" />
     <ClInclude Include="GMSave\gm80_diag.h" />
+    <ClInclude Include="GMSave\gm80_ext_project.h" />
+    <ClInclude Include="GMSave\gm80_ext_sync.h" />
     <ClInclude Include="GMSave\project_watcher.h" />
     <ClInclude Include="GMSave\merge_flow.h" />
     <ClInclude Include="GMSave\diff3.h" />
@@ -86,6 +88,8 @@
     <ClCompile Include="pch.cpp" />
     <ClCompile Include="GMSave\gm_log.cpp" />
     <ClCompile Include="GMSave\gm80_diag.cpp" />
+    <ClCompile Include="GMSave\gm80_ext_project.cpp" />
+    <ClCompile Include="GMSave\gm80_ext_sync.cpp" />
     <ClCompile Include="GMSave\ide_hooks.cpp" />
     <ClCompile Include="GMSave\gm80_load.cpp" />
     <ClCompile Include="GMSave\gm80_save.cpp" />

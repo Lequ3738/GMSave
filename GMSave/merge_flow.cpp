@@ -12,6 +12,7 @@
 #include "gm80_save.h"
 #include "diff3.h"
 #include "project_watcher.h"
+#include "gm80_ext_sync.h"
 #include "gm_log.h"
 #include "i18n.h"
 #include <windows.h>
@@ -135,9 +136,12 @@ static std::string through_ide_lens(const std::string& s)
 
 static bool is_binary_rel(const std::wstring& rel)
 {
+    // .ged/.gex/.dat are the extension-package trio: binary by construction
+    // (encrypted metadata, zlib blocks). Treating either as text would hand
+    // diff3 a byte soup and corrupt the package on any merge.
     static const wchar_t* kBinExt[] = {L".png", L".gif", L".jpg", L".jpeg",
         L".bmp", L".ico", L".cur", L".wav", L".mp3", L".mid", L".midi", L".ogg",
-        L".bin", L".dat", L".rtf", nullptr};
+        L".bin", L".dat", L".rtf", L".ged", L".gex", nullptr};
     // Included-file payloads are arbitrary user data.
     if (rel.rfind(L"datafiles\\include\\", 0) == 0) return true;
     size_t dot = rel.find_last_of(L'.');
@@ -207,6 +211,21 @@ struct DiskEntry
     long long mtime = 0;
 };
 
+// Top-level trees the merge flow must never reconcile.
+//
+// `cache` is GMSave's own bookkeeping. `extensions` is plain user content:
+// GM 8.0's save never writes it — extension packages are installed files the
+// IDE only reads — so a package absent from the staging tree means "the save
+// does not cover this directory", NOT "the IDE dropped it". Reconciling it
+// would read every project package as a stale orphan and delete it.
+static bool tree_skip(const std::wstring& rel, const std::wstring& skipTop)
+{
+    if (!skipTop.empty() &&
+        (rel == skipTop || rel.rfind(skipTop + L"\\", 0) == 0))
+        return true;
+    return rel == L"extensions" || rel.rfind(L"extensions\\", 0) == 0;
+}
+
 // Single-pass tree enumeration via FindFirstFileExW: every entry arrives with
 // its size and mtime attached, replacing the previous std::filesystem iterator
 // plus one GetFileAttributesExW probe per file — the save path's constant
@@ -242,9 +261,7 @@ static void enumerate_tree_meta(const std::wstring& root,
             if (n[0] == L'.' && (n[1] == 0 || (n[1] == L'.' && n[2] == 0)))
                 continue;
             std::wstring rel = relPrefix + n;
-            if (!skipTop.empty() &&
-                (rel == skipTop || rel.rfind(skipTop + L"\\", 0) == 0))
-                continue;
+            if (tree_skip(rel, skipTop)) continue;
             DWORD attr = fd.dwFileAttributes;
             if (attr & FILE_ATTRIBUTE_DIRECTORY)
             {
@@ -1767,6 +1784,17 @@ MergeFlowResult merge_flow_run(const std::wstring& projDir, bool review,
     // external change — let the no-baseline branch below re-baseline instead.
     {
         GmPerfSpan _pf("merge.precheck");
+        // extensions\ has its own baseline (gm80_ext_changed) because the
+        // manifest comparison skips that tree entirely. A package change there
+        // needs nothing merged, but DOES need a reload for the overlay to pick
+        // the new set up — so it must not be folded into "nothing to do".
+        if (gm80_ext_changed(projDir) && !merge_flow_disk_differs(projDir))
+        {
+            gm_log("MergeFlow: extensions\\ changed externally — reloading");
+            gm80_ext_ack(projDir);
+            project_watcher_reload_project();
+            return MergeFlowResult::RELOADED;
+        }
         if (!merge_flow_disk_differs(projDir) &&
             merge_flow_snapshot_exists(projDir))
         {

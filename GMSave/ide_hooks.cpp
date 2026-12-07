@@ -5,6 +5,8 @@
 #include "delphi.h"
 #include "gm80_save.h"
 #include "gm80_load.h"
+#include "gm80_ext_sync.h"
+#include "gm80_ext_project.h"
 #include "project_watcher.h"
 #include "merge_flow.h"
 #include "dead_asset_check.h"
@@ -378,6 +380,12 @@ static void __stdcall do_gm80_save_if_needed()
             {
                 gm_log("Save: .gm80 complete");
                 clear_updated_flags();
+                // extensions.txt was just rewritten from the in-memory enabled
+                // set, so it is now the authoritative package list: bring the
+                // project's own extensions\ directory in step with it (import
+                // what the list names, drop what it doesn't). Must run before
+                // the watcher re-arms, or our own copies read as foreign.
+                gm80_ext_sync(g_gm80_save_path, gm80_ui_quiet());
                 // Re-arm the watcher + SAVE_END so subsequent foreign edits are seen.
                 project_watcher_start(g_gm80_save_path);
                 project_watcher_mark_saved();
@@ -387,6 +395,10 @@ static void __stdcall do_gm80_save_if_needed()
                 gm80_save_progress_install(&save_progress_sink, 78, 98);
                 merge_flow_snapshot_refresh(g_gm80_save_path,
                     &gm80_save_written_files());
+                // The sync above is part of the saved state — adopt it as the
+                // extensions baseline so the watcher doesn't see our own work
+                // as a foreign change and reload right after saving.
+                gm80_ext_ack(g_gm80_save_path);
                 ok = true;
             }
         }
@@ -751,6 +763,9 @@ static int __stdcall check_and_do_gm80_load()
     if (!is_gm80)
     {
         gm_log("check_gm80: not .gm80 path='%s' -> 0", projPath);
+        // .gmk has no project-level packages; drop the previous project's
+        // directory so the action-library redirect stops pointing into it.
+        gm80_ext_project_clear();
         return 0;
     }
 
@@ -783,6 +798,10 @@ static int __stdcall check_and_do_gm80_load()
         project_watcher_start(dirPath);
         // Disk == IDE memory → snapshot the three-way merge base.
         merge_flow_snapshot_refresh(dirPath);
+        // Adopt the extensions\ state just loaded as the change baseline, so
+        // an external package change after this point is what triggers a
+        // reload (not the packages that were already there).
+        gm80_ext_ack(dirPath);
         return 1;
     }
 
