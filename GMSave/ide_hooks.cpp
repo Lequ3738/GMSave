@@ -765,7 +765,13 @@ static int __stdcall check_and_do_gm80_load()
         gm_log("check_gm80: not .gm80 path='%s' -> 0", projPath);
         // .gmk has no project-level packages; drop the previous project's
         // directory so the action-library redirect stops pointing into it.
-        gm80_ext_project_clear();
+        // The compile/run path also reaches this hook with the game's temp
+        // .exe — that is not a project switch. Clearing there would blank
+        // g_projectDir before GM80_SaveExtensions builds the game, and the
+        // .dat redirect would silently fall back to the global package.
+        size_t elen = strlen(projPath);
+        bool is_exe = elen >= 4 && _stricmp(projPath + elen - 4, ".exe") == 0;
+        if (!is_exe) gm80_ext_project_clear();
         return 0;
     }
 
