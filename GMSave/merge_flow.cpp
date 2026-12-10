@@ -519,6 +519,37 @@ bool merge_flow_snapshot_exists(const std::wstring& projDir)
         snap);
 }
 
+void merge_flow_collect_disk_changes(const std::wstring& projDir,
+    std::vector<std::wstring>& out)
+{
+    std::vector<SnapEntry> snap;
+    if (!read_snapshot_manifest(snapshot_dir_of(projDir) / L"manifest.json", snap))
+        return; // no baseline: nothing to compare against
+    std::map<std::wstring, SnapEntry> byRel;
+    for (auto& e : snap) byRel[e.rel] = e;
+
+    std::vector<DiskEntry> disk;
+    enumerate_tree_meta(projDir, L"cache", disk);
+    for (auto& d : disk)
+    {
+        auto it = byRel.find(d.rel);
+        if (it == byRel.end())
+        {
+            out.push_back(d.rel); // new foreign file
+            continue;
+        }
+        if (d.size != it->second.size)
+        {
+            out.push_back(d.rel);
+            continue;
+        }
+        if (d.mtime == it->second.mtime) continue; // fast path: untouched
+        // mtime-only touch (or a same-size rewrite): confirm with content.
+        std::string data = read_bytes(fs::path(projDir) / d.rel);
+        if (fnv1a(data) != it->second.hash) out.push_back(d.rel);
+    }
+}
+
 // ==== Editor-window helpers ====
 
 static const struct
@@ -1792,8 +1823,12 @@ MergeFlowResult merge_flow_run(const std::wstring& projDir, bool review,
         {
             gm_log("MergeFlow: extensions\\ changed externally — reloading");
             gm80_ext_ack(projDir);
-            project_watcher_reload_project();
-            return MergeFlowResult::RELOADED;
+            switch (project_watcher_reload_project())
+            {
+            case ProjectReloadResult::RELOADED: return MergeFlowResult::RELOADED;
+            case ProjectReloadResult::BLOCKED:  return MergeFlowResult::RELOAD_BLOCKED;
+            default:                            return MergeFlowResult::RELOAD_FAILED;
+            }
         }
         if (!merge_flow_disk_differs(projDir) &&
             merge_flow_snapshot_exists(projDir))
@@ -2298,6 +2333,33 @@ MergeFlowResult merge_flow_run(const std::wstring& projDir, bool review,
     else
         gm_log("MergeFlow: applied — reloading project");
 
-    project_watcher_reload_project();
-    return MergeFlowResult::RELOADED;
+    // Hand the externally-changed resources to the save pass: after this
+    // reload their per-resource timestamps are 0, so smart save would skip
+    // them forever and the agent's loose formatting would stay on disk. The
+    // next real save re-serializes them in the canonical format. Text files
+    // only — binary payloads have no canonical form.
+    {
+        std::vector<std::wstring> extChanged;
+        for (auto& mf : s1.files)
+        {
+            if (mf.binary) continue;
+            bool remoteChanged = mf.hasRemote &&
+                (!mf.hasBase || mf.hashRemote != mf.hashBase);
+            if (remoteChanged) extChanged.push_back(mf.rel);
+        }
+        if (!extChanged.empty())
+        {
+            gm_log("MergeFlow: %zu externally changed text file(s) queued for "
+                   "canonical rewrite on the next save",
+                extChanged.size());
+            gm80_save_mark_external(projDir, extChanged);
+        }
+    }
+
+    switch (project_watcher_reload_project())
+    {
+    case ProjectReloadResult::RELOADED: return MergeFlowResult::RELOADED;
+    case ProjectReloadResult::BLOCKED:  return MergeFlowResult::RELOAD_BLOCKED;
+    default:                            return MergeFlowResult::RELOAD_FAILED;
+    }
 }

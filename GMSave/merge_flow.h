@@ -34,6 +34,13 @@ bool merge_flow_disk_differs(const std::wstring& projDir);
 // into a verified nothing-to-do.
 bool merge_flow_snapshot_exists(const std::wstring& projDir);
 
+// Relative paths (project-root-relative, backslash form) of files whose disk
+// size/mtime no longer match the base snapshot. Used by the save hook's
+// "overwrite the external changes" choice: the resources behind those files
+// must be rewritten by the save instead of being smart-skipped.
+void merge_flow_collect_disk_changes(const std::wstring& projDir,
+    std::vector<std::wstring>& out);
+
 // ==== The flow (main thread: the watcher tick, the save-side hook, or the
 // unattended force-sync entry) ====
 // Cheap stat pre-check → pass-1 analysis (the GATE, taken with editor windows
@@ -63,6 +70,12 @@ enum class MergeFlowResult
     REBASED,       // no baseline snapshot existed: one was re-created from the
                    // current disk and this round was skipped — the external
                    // change was NOT applied (redoing it merges it normally)
+    RELOAD_FAILED, // apply succeeded but the reload's project load failed: the
+                   // IDE memory is half-initialized, so this must never be
+                   // reported as "synced"
+    RELOAD_BLOCKED, // apply succeeded but the preflight refused the reload —
+                    // the disk is still the state that cannot load, and the
+                    // agent must fix it before the next sync
 };
 
 // Reporting a NO_RELOAD/REBASED round as NOTHING_TO_DO is what lets an

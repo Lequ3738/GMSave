@@ -84,3 +84,14 @@ bool gm80_capture_tree_state(void* gm_base, const std::wstring& projDir);
 // baseline already established, the save skipped every type and shipped a
 // stub tree whose "missing" files read as IDE-side deletions (2026-09-15).
 void gm80_save_set_force_full(bool on);
+
+// ==== External-change canonical rewrite ====
+// The merge flow hands over the project-relative paths of files that changed
+// on the disk side. Their resources are re-serialized by the next real save
+// even though smart save would skip them: a reload leaves per-resource
+// timestamps at 0 while the save watermark survives, so timestamps alone would
+// never pick them up again. The set is per project and is consumed by a
+// successful real save (not by the merge flow's staging save).
+void gm80_save_mark_external(const std::wstring& projDir,
+    const std::vector<std::wstring>& relPaths);
+void gm80_save_clear_external();

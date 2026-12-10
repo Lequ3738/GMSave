@@ -292,6 +292,42 @@ static bool gm80_save_seh(void* base, const std::wstring& path)
 
 static void __stdcall do_gm80_save_if_needed()
 {
+    // Hard gate: the last .gm80 load failed, so the IDE's resource arrays are
+    // half-initialized. Serializing them would write a stub project over the
+    // real files, and the stale-resource cleanup at the end of a save would
+    // delete files that "disappeared" only because the load aborted. Refuse
+    // before touching anything — the agent's fix→sync loop is the only way out
+    // (sync retries a plain reload against the disk).
+    // Return 0 = "save handled, nothing written": save_thunk turns that into
+    // success for GM, so the IDE does not fall back to the native .gmk path.
+    if (gm80_load_last_failed())
+    {
+        gm_log("Save: REFUSED — last project load failed, IDE memory is "
+               "half-initialized");
+        if (gm80_ui_quiet())
+        {
+            gm80_ui_suppressed(2);
+        }
+        else
+        {
+            MessageBoxW(gm80_prompt_owner(),
+                tr(L"The project did not finish loading, so Game Maker's memory "
+                   L"holds only a partial project.\r\n\r\n"
+                   L"Saving now would overwrite the real files with that "
+                   L"partial state and delete resources that failed to load.\r\n\r\n"
+                   L"Fix the project files on disk and reload the project "
+                   L"(or run sync from the external agent) before saving.",
+                   L"工程没有载入完成，Game Maker 内存里只有残缺的工程数据。\r\n\r\n"
+                   L"现在保存会用这份残缺状态覆盖真实文件，并删除那些没能载入的资源。\r\n\r\n"
+                   L"请先修好磁盘上的工程文件并重新载入工程（或从外部 agent 执行"
+                   L"同步），然后再保存。"),
+                L"Game Maker 8.0",
+                MB_OK | MB_ICONERROR | MB_TOPMOST);
+        }
+        // The watcher was not stopped yet on this path; it keeps running so a
+        // later external fix is still noticed.
+        return;
+    }
     // Stop the file watcher first so our own writes are never seen as foreign.
     project_watcher_stop();
     // Save-side conflict check: disk carries external changes our snapshot
@@ -348,8 +384,25 @@ static void __stdcall do_gm80_save_if_needed()
             // both entry paths (this hook used to reload right under them).
             // After it returns the IDE holds the merged state — nothing left
             // to save for this Ctrl+S.
-            bool reloaded = merge_flow_run(g_gm80_save_path, false) ==
-                MergeFlowResult::RELOADED;
+            MergeFlowResult mf = merge_flow_run(g_gm80_save_path, false);
+            const bool reloaded = mf == MergeFlowResult::RELOADED;
+            if (!reloaded)
+            {
+                // RELOADED is the only outcome where the IDE holds the merged
+                // state. The two reload failures leave it stale or blanked, so
+                // they must be named in the log — the save is silently skipped
+                // either way, and nothing else will mention why.
+                const char* why = "the flow did not reach a reload";
+                if (mf == MergeFlowResult::RELOAD_FAILED)
+                    why = "the merged project failed to load; IDE memory is now blank";
+                else if (mf == MergeFlowResult::RELOAD_BLOCKED)
+                    why = "the merged project was refused by the load preflight";
+                else if (mf == MergeFlowResult::NOTHING_TO_DO)
+                    why = "the disk matched the snapshot — nothing to merge";
+                else if (mf == MergeFlowResult::NO_RELOAD)
+                    why = "the flow returned without reloading";
+                gm_log("Save: merge flow result=%d — %s", (int)mf, why);
+            }
             // This hook stopped the watcher on entry and the flow only
             // restarts it through a successful reload. If we got here without
             // one (user cancelled, or the apply aborted because the disk
@@ -363,6 +416,20 @@ static void __stdcall do_gm80_save_if_needed()
         }
         // IDNO falls through: this save overwrites; the snapshot refresh
         // below re-baselines so later external changes are detected cleanly.
+    }
+    // "Overwrite the external changes": the smart save would skip the very
+    // resources whose files were edited outside (their timestamps are old), so
+    // tell it to rewrite them. Only reached when the user chose to overwrite.
+    if (diskDiffers)
+    {
+        std::vector<std::wstring> changed;
+        merge_flow_collect_disk_changes(g_gm80_save_path, changed);
+        if (!changed.empty())
+        {
+            gm_log("Save: overwriting %zu externally changed file(s)",
+                changed.size());
+            gm80_save_mark_external(g_gm80_save_path, changed);
+        }
     }
     gm_log("Save: writing .gm80 to '%S'", g_gm80_save_path.c_str());
     gm80_progress_show();
@@ -654,8 +721,22 @@ static const char* g_load_file_path = nullptr;
 static void* g_msg_trampoline = nullptr; // trampoline for ShowMessage hook
 static const char* g_msg_text = nullptr; // EAX passed to ShowMessage
 
-// Log function for ShowMessage hook — callerAddr is the ORIGINAL return address
-static void __stdcall msg_log(void* callerAddr)
+// One-shot suppression for GM's own load-failure box. When a .gm80 load fails,
+// GM80_LoadRecentProject's failure branch (0x59B954) calls sub_4518B0 with
+// "加载错误: 文件已损坏" and then InitializeProject. That box is modal and NOT
+// under the quiet lease (sub_4518B0 is GM code we do not own), so it stays on
+// screen and every later sync sees "a non-editor modal is open" → deferred/2.
+// The agent's fix→sync loop could then never converge. The flag is raised by
+// every caller that triggers a load it will report itself (initial open and the
+// sync reload) and consumed here, so exactly one box per reported failure is
+// swallowed — every other GM message still appears.
+//
+// Non-static: gm80_arm_failure_box_swallow() (project_watcher.cpp) sets it.
+volatile LONG g_swallow_next_msg = 0;
+
+// Log function for ShowMessage hook — callerAddr is the ORIGINAL return address.
+// Returns 1 when the caller must skip the original sub_4518B0 call.
+static int __stdcall msg_log(void* callerAddr)
 {
     uint8_t* base = (uint8_t*)GetModuleHandle(NULL);
     uint32_t callerRva = base ? (uint32_t)((uint8_t*)callerAddr - base) : 0;
@@ -672,11 +753,36 @@ static void __stdcall msg_log(void* callerAddr)
             buf[len] = 0;
         }
     }
+    // The failure box is raised by GM right after our own load report was
+    // published, and 0x59B954 is the only site allowed to be swallowed.
+    //
+    // Order matters: the caller check comes FIRST and the flag is consumed
+    // only on a match. Consuming first burned the one-shot on any unrelated
+    // sub_4518B0 that happened in between (Release builds differ in timing
+    // here), so the box we meant to swallow was the one that got through.
+    if (callerRva == 0x19B954 && InterlockedExchange(&g_swallow_next_msg, 0) != 0)
+    {
+        gm_log("ShowMessage SUPPRESSED (load failure already reported): text='%s'",
+            buf);
+        return 1;
+    }
     gm_log("ShowMessage called: text='%s' callerRVA=0x%X (callerAddr=0x%p)", buf,
         callerRva, callerAddr);
+    return 0;
 }
 
-// Thunk for ShowMessage hook — logs message + original caller RVA
+// Thunk for ShowMessage hook — logs message + original caller RVA, and skips the
+// original call when msg_log says so.
+//
+// Stack discipline: on entry [esp] = the call's return address. After the three
+// pushes, [esp+12] is that return address (what msg_log wants) and the saved EAX
+// sits at [esp]. msg_log is __stdcall, so it pops its own argument and the two
+// register pops leave [esp] = saved EAX, [esp+4] = return address.
+//
+// The swallow path must therefore `pop eax` and then `jmp` through the return
+// address that is now at [esp] — NOT `ret`: `ret` would pop the saved EAX as the
+// target and jump into the message string. That was the bug: the box was
+// skipped but the caller returned into garbage.
 __declspec(naked) static void msg_hook_thunk()
 {
     __asm {
@@ -685,11 +791,16 @@ __declspec(naked) static void msg_hook_thunk()
         push ecx
         push edx
         push dword ptr [esp+12] // Original return addr (at esp+12: after eax,ecx,edx pushes)
-        call msg_log // msg_log(original_caller_addr)
-        pop edx // Clean up
-        pop ecx
+        call msg_log // msg_log(original_caller_addr) -> EAX 1 = swallow
+        pop edx // Restore original EDX
+        pop ecx // Restore original ECX
+        test eax, eax
+        jnz swallow
         pop eax // Restore EAX (message string)
         jmp dword ptr [g_msg_trampoline] // Execute original ShowMessage
+    swallow:
+        pop eax // Discard the message pointer; [esp] is now the return address
+        ret
     }
 }
 
@@ -723,6 +834,15 @@ __declspec(naked) static void parse_gmk_or_gm80_thunk()
         pop ecx // Clean up saved stream
         cmp eax, 0
         je call_original
+        cmp eax, 1
+        je handled_ok
+        // .gm80 handled but FAILED: return AL=0 without running the native
+        // loader (it would try to parse the .gm80 metadata file as a binary
+        // project and leave a worse, partially-loaded state).
+        xor al, al
+        ret
+
+handled_ok:
         // .gm80 handled successfully: AL=1
         mov al, 1
         ret
@@ -746,7 +866,11 @@ done:
     }
 }
 
-// Check if the file path (passed in EAX to sub_5D453C) is a .gm80 project
+// Check if the file path (passed in EAX to sub_5D453C) is a .gm80 project.
+// Returns 1 = .gm80 handled successfully, 0 = not ours (run the native
+// loader), -1 = .gm80 detected but the load failed — the stubs must return
+// failure WITHOUT falling back to the native .gmk loader (which would try to
+// parse the .gm80 metadata file as a binary project and leave a worse state).
 static int __stdcall check_and_do_gm80_load()
 {
     const char* projPath = g_load_file_path;
@@ -771,14 +895,27 @@ static int __stdcall check_and_do_gm80_load()
         // .dat redirect would silently fall back to the global package.
         size_t elen = strlen(projPath);
         bool is_exe = elen >= 4 && _stricmp(projPath + elen - 4, ".exe") == 0;
-        if (!is_exe) gm80_ext_project_clear();
+        if (!is_exe)
+        {
+            gm80_ext_project_clear();
+            // A native project is now open; the previous .gm80 load report no
+            // longer describes the IDE state.
+            gm80_load_report_reset();
+        }
         return 0;
     }
 
     gm_log("Load: .gm80 detected '%s'", projPath);
 
+    // The ForceSync channel must exist before the first SUCCESSFUL load: if
+    // this load fails, IDE memory is left empty and the only recovery is a
+    // plain reload — which the agent triggers through that channel. Remember
+    // the metadata path too (GM80_ProjectPath is written only on success).
+    project_watcher_ensure_timer_window();
+    project_watcher_note_gm80_path(projPath);
+
     int wlen = MultiByteToWideChar(CP_ACP, 0, projPath, (int)len, NULL, 0);
-    if (wlen <= 0) return 0;
+    if (wlen <= 0) return -1;
     std::wstring wpath(wlen, L'\0');
     MultiByteToWideChar(CP_ACP, 0, projPath, (int)len, &wpath[0], wlen);
 
@@ -812,7 +949,20 @@ static int __stdcall check_and_do_gm80_load()
     }
 
     gm_log("Load: gm80_load_project failed");
-    return 0;
+    // The project did not load: GM already ran InitializeProject before our
+    // hook, so the resource arrays are half-initialized. Leaving them is itself
+    // dangerous — the save hook would serialize that stub over the real files.
+    // Clear the project (child forms + path; GM's failure branch does the
+    // re-initialization right after this returns). The load report stays
+    // published so the agent can read why it failed.
+    //
+    // Arm the one-shot box swallow: GM's failure branch will raise
+    // "加载错误: 文件已损坏" for a load we have already reported in detail, and
+    // that modal is not under the quiet lease — it would keep every later sync
+    // deferred. The flag is consumed by that exact call site only.
+    InterlockedExchange(&g_swallow_next_msg, 1);
+    gm80_close_project_silent();
+    return -1;
 }
 
 // ==== Function-level hook for sub_5D453C (load project) ====
@@ -835,16 +985,24 @@ __declspec(naked) static void load_func_hook()
         pop edx // EDX = original arg1
         pop ecx // ECX = original arg2
         // [esp] = original EAX (file path), [esp+4] = ret_addr
-        test eax, eax // Handled?
-        jnz handled
+        test eax, eax // 0 = not ours
+        jz not_handled
+        cmp eax, 1
+        je handled_ok
+        // .gm80 handled but FAILED: report failure to sub_5D453C's caller and
+        // do NOT run the native loader on the .gm80 metadata file.
+        pop eax // Discard saved file path
+        xor eax, eax
+        ret
 
+not_handled:
         // Not handled: jump to the trampoline with the original registers.
         pop eax // Discard original file path
         mov eax, dword ptr [g_load_file_path] // EAX = path (a1)
         // EAX=path, EDX=arg1, ECX=arg2, [esp]=ret_addr — perfect for trampoline
         jmp dword ptr [g_trampoline_5D453C]
 
-handled:
+handled_ok:
         // [esp] = original EAX, [esp+4] = ret_addr
         pop eax // Discard saved file path
         mov eax, 1 // sub_5D453C returns a bool (tail: movzx eax,[ebp+var_9]);
@@ -856,18 +1014,28 @@ handled:
     }
 }
 
-// Compile-time project path override. sub_5DBEAC's run-game flow loads the
-// project path with `mov eax, GM80_ProjectPath` at 0x5DBF14 (compile, feeds
-// the exe) and 0x5DBF2B (game command-line arg, from which the running game
-// derives working_directory — verified: double-clicking the exe with no
-// argument makes working_directory = exe folder). Both call sites are
-// patched to `call compile_path_eax`, which returns the .gm80 FOLDER for
-// .gm80 projects (…\X.gm80 instead of the metadata file …\X.gm80\Y.gm80)
-// so the game resolves the project root. 0x1EA27C itself is never modified
-// — IDE semantics (history, open, save) stay on the metadata-file path.
-// The embed flow reads the path as a Delphi AnsiString (length at [ptr-4]),
-// so the returned pointer MUST be a real Delphi string — a bare C buffer
-// makes the embed read garbage and the game falls back to the exe folder.
+// Project path override for the three places that read GM80_ProjectPath on an
+// exe-producing path. Each is patched from `mov eax, GM80_ProjectPath` (5
+// bytes, A1+imm32) to `call compile_path_eax`, which returns the .gm80 FOLDER
+// (…\X.gm80) instead of the metadata file (…\X.gm80\Y.gm80):
+//
+//   0x5DBF2B  run-game — becomes CreateProcessA's lpCurrentDirectory, i.e. the
+//             running game's working_directory. The functional one.
+//   0x5DBF14  run-game — only renames the temp exe; the value reaches
+//             GM80_WriteStandaloneExe as EDX, which that function never reads.
+//   0x5DAECD  export — only the default file name of the "save as .exe" dialog
+//             (ChangeFileExt → SaveDialog.FileName).
+//
+// 0x1EA27C itself is never modified — IDE semantics (history, open, save) stay
+// on the metadata-file path.
+//
+// The consumers read the result as a Delphi AnsiString (length at [ptr-4]), so
+// the returned pointer MUST be a real Delphi string — a bare C buffer makes
+// them read garbage. Hence the static refcount/-1 header below.
+//
+// One static buffer backs all three sites. Safe because each site reads the
+// value and consumes it immediately (ChangeFileExt / ExtractFileDir copy it)
+// before any other patched site can run — they belong to disjoint flows.
 static const char* __stdcall get_compile_folder()
 {
     uint8_t* base = (uint8_t*)GetModuleHandle(NULL);
@@ -1096,23 +1264,41 @@ bool ide_hooks_install(HMODULE gm_base)
         gm_log("Hooked sub_5D453C entry (load + compile)");
     }
 
-    // ==== Patch `mov eax, GM80_ProjectPath` at 0x5DBF14 / 0x5DBF2B ====
-    // (run-game flow, sub_5DBEAC). Replaced with `call compile_path_eax` —
-    // EAX gets the .gm80 FOLDER for .gm80 projects instead of the metadata
-    // FILE path. 0x5DBF14 feeds the compile (embedded into the exe);
-    // 0x5DBF2B feeds the game's command-line argument, from which the game
-    // derives working_directory (verified: double-clicking the exe with no
-    // argument makes working_directory = exe folder). 0x1EA27C itself keeps
-    // the metadata-file path for IDE semantics.
+    // ==== Patch `mov eax, GM80_ProjectPath` in the two exe-producing flows ====
+    // Replaced with `call compile_path_eax`, which yields the .gm80 FOLDER
+    // (…\X.gm80) for .gm80 projects instead of the metadata file
+    // (…\X.gm80\Y.gm80). 0x1EA27C itself is never modified — IDE semantics
+    // (history, open, save) stay on the metadata-file path.
+    //
+    // 0x5DBF2B (run-game, sub_5DBEAC) is the one that matters functionally:
+    // its value becomes CreateProcessA's lpCurrentDirectory, i.e. the running
+    // game's working_directory. Verified by double-clicking an exe with no
+    // argument: working_directory = the exe's folder.
+    //
+    // 0x5DBF14 only renames the temp exe: the value reaches
+    // GM80_WriteStandaloneExe as EDX, which that function never reads (EDX is
+    // overwritten at 0x5D41C1 before any use). Kept for the temp file name.
+    //
+    // 0x5DAECD (export, GM80_CreateStandalone1Click) only feeds the default
+    // file name of the "save as .exe" dialog: ChangeFileExt(path, ".exe") →
+    // SaveDialog.FileName. Patching it makes the default land next to the
+    // project folder (…\X.exe) instead of inside it (…\X.gm80\Y.exe), which
+    // matches .gmk behaviour and keeps the exe out of the watched tree. The
+    // actual output path is whatever the user picks in the dialog.
     {
         void* dest = base + 0x1DBF14;
         patch_call(dest, (void*)compile_path_eax);
-        gm_log("Patched 0x5DBF14 (compile project path -> folder)");
+        gm_log("Patched 0x5DBF14 (run: temp exe name -> folder stem)");
     }
     {
         void* dest = base + 0x1DBF2B;
         patch_call(dest, (void*)compile_path_eax);
         gm_log("Patched 0x5DBF2B (run command-line project path -> folder)");
+    }
+    {
+        void* dest = base + 0x1DAECD;
+        patch_call(dest, (void*)compile_path_eax);
+        gm_log("Patched 0x5DAECD (export default exe location -> beside folder)");
     }
 
     // NOTE: hooking sub_521D84 (game launch) crashed Softwrap.dll (GM 8.0's

@@ -13,10 +13,32 @@
 #define ADDR_COMPARETEXT           0xA0C8     // CompareText — case-insensitive AnsiString compare
 #define ADDR_LSTRASG              0x005528   // @LStrAsg — AnsiString assign
 #define ADDR_LSTRCAT              0x005544   // @LStrCat — AnsiString concat (+0x1C from LStrAsg)
-#define ADDR_LSTRCLR              0x0047E8   // @LStrClr — AnsiString free
+// @LStrClr — AnsiString free. Takes Var* in EAX (NOT the string), decrements
+// the refcount at [ptr-8] and FreeMems when it hits zero.
+// CORRECTED 2026-12-10: this used to read 0x0047E8, which IDA shows as a bare
+// `retn` (nullsub_43) — calling it would silently leak instead of freeing.
+#define ADDR_LSTRCLR              0x0054D4   // Verified: GM80_LStrClr @ 0x4054D4
 #define ADDR_MEMSTREAM_CREATE     0x004560   // TMemoryStream.Create
 #define ADDR_TOBJECT_FREE         0x004590   // TObject.Free
 #define ADDR_GETCURRENTTIME       0x0CF18    // Now() / GetCurrentTime — returns double
+
+// ==== Project lifecycle (verified 2026-12-10 in IDA) ====
+// TMainForm's published method table at 0x5D7FD6 lists id=16 "New1Click"
+// @ 0x5DA9C4. It is 44 bytes and IDA never defined it as a function, so
+// xrefs_to/decompile find nothing — the bytes are valid code (53 8B D8 ...).
+//   push ebx; mov ebx,eax            ; Self = TMainForm
+//   call 0x5DC054                    ; CloseAllChildForms
+//   call 0x5D94A4                    ; dirty check + save prompt (1=go, 0=cancel)
+//   jz  ret                          ; cancel
+//   LStrClr(&GM80_ProjectPath)
+//   call 0x59B7EC                    ; GM80_InitializeProject
+// The tail from 0x5DA9DF is the zero-dialog part; GMSave composes the same
+// three steps itself so it can close a half-initialized project silently.
+#define ADDR_NEW_PROJECT_CLICK    0x1DA9C4   // New1Click (menu OnClick, EAX=Self)
+#define ADDR_PROJECT_DIRTY_ASK    0x1D94A4   // dirty check + "save changes?" prompt
+#define ADDR_CLOSE_ALL_CHILD_FORMS 0x1DC054  // GM80_CloseAllChildForms(form)
+#define ADDR_INIT_PROJECT         0x197B7EC  // GM80_InitializeProject
+#define ADDR_CHECK_TIMER_TICK     0x1D9BC4   // CheckTimerTimer — rebuilds the title
 
 // ==== Save / Load / Init ====
 #define ADDR_SAVE_PROJECT         0x19B620   // Save project to stream (section dispatcher)

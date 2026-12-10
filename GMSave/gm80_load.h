@@ -9,6 +9,15 @@ namespace fs = std::filesystem;
 // gm_base: GetModuleHandle(NULL) of GameMaker.exe
 bool gm80_load_project(void* gm_base, const std::wstring& path);
 
+// Reload preflight: read-only checks mirroring the loader's only deterministic
+// failure points (project folder missing, a .gm80 metadata candidate exists
+// but none is readable, file version newer than this build). A reload calls
+// this BEFORE GM80_LoadRecentProject: the IDE's reload destroys the current
+// project first (InitializeProject), so a state that cannot load must be
+// rejected while the old project is still intact. Initial open does not use
+// it — there is no previous project to protect.
+bool gm80_preflight_load(const std::wstring& projDir, std::wstring& error);
+
 // Background reloads (watcher tick, merge apply, force-sync) run unattended:
 // while quiet, load problems are logged but shown no message box — a modal
 // box would stall the silent flow. Manual opens report them. Set around

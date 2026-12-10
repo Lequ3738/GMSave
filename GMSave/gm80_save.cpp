@@ -317,6 +317,186 @@ static std::string ascii_lower(const std::string& s)
     return r;
 }
 
+// ==== External-change canonical rewrite ====
+// Project-relative paths handed over by the merge flow / the save hook's
+// "overwrite" choice. Mapped to (type, resource name) so the per-type loops
+// below can bypass the smart-skip timestamp check for exactly those resources.
+// Type indices match the changed[] array in gm80_save_to_path.
+static std::wstring g_ext_root;
+static std::map<int, std::set<std::string> > g_ext_names;
+static std::set<std::string> g_ext_data_names;
+static bool g_ext_valid = false;
+
+static std::string wide_to_ansi_path(const std::wstring& w)
+{
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(
+        CP_ACP, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return std::string();
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
+    return s;
+}
+
+static int ext_type_index(const std::wstring& top)
+{
+    if (_wcsicmp(top.c_str(), L"sprites") == 0) return 0;
+    if (_wcsicmp(top.c_str(), L"sounds") == 0) return 1;
+    if (_wcsicmp(top.c_str(), L"backgrounds") == 0) return 2;
+    if (_wcsicmp(top.c_str(), L"paths") == 0) return 3;
+    if (_wcsicmp(top.c_str(), L"scripts") == 0) return 4;
+    if (_wcsicmp(top.c_str(), L"fonts") == 0) return 5;
+    if (_wcsicmp(top.c_str(), L"timelines") == 0) return 6;
+    if (_wcsicmp(top.c_str(), L"objects") == 0) return 7;
+    if (_wcsicmp(top.c_str(), L"rooms") == 0) return 8;
+    return -1;
+}
+
+// Layout knowledge mirrors the save functions: directory resources keep the
+// name in the first path component (sprites/foo/sprite.txt), flat resources in
+// the file stem (objects/foo.txt). datafiles/ carries the included-file name
+// either as <name>.txt or as the payload under include/.
+static void ext_add_rel(const std::wstring& relIn)
+{
+    std::wstring rel = relIn;
+    for (auto& c : rel)
+        if (c == L'/') c = L'\\';
+    while (rel.rfind(L".\\", 0) == 0) rel = rel.substr(2);
+    size_t p1 = rel.find(L'\\');
+    if (p1 == std::wstring::npos) return;
+    std::wstring top = rel.substr(0, p1);
+    std::wstring rest = rel.substr(p1 + 1);
+    size_t p2 = rest.find(L'\\');
+    std::wstring second = (p2 == std::wstring::npos) ? rest : rest.substr(0, p2);
+    if (second.empty()) return;
+
+    if (_wcsicmp(top.c_str(), L"datafiles") == 0)
+    {
+        if (_wcsicmp(second.c_str(), L"include") == 0 && p2 != std::wstring::npos)
+        {
+            std::wstring payload = rest.substr(p2 + 1);
+            if (payload.find(L'\\') != std::wstring::npos) return;
+            second = payload;
+        }
+        else
+        {
+            size_t dot = second.find_last_of(L'.');
+            if (dot != std::wstring::npos &&
+                _wcsicmp(second.c_str() + dot, L".txt") == 0)
+                second = second.substr(0, dot);
+        }
+        if (!second.empty())
+            g_ext_data_names.insert(ascii_lower(wide_to_ansi_path(second)));
+        return;
+    }
+
+    int type = ext_type_index(top);
+    if (type < 0) return;
+    if (p2 == std::wstring::npos)
+    {
+        size_t dot = second.find_last_of(L'.');
+        if (dot != std::wstring::npos) second = second.substr(0, dot);
+    }
+    if (second.empty()) return;
+    g_ext_names[type].insert(ascii_lower(wide_to_ansi_path(second)));
+}
+
+void gm80_save_mark_external(const std::wstring& projDir,
+    const std::vector<std::wstring>& relPaths)
+{
+    g_ext_root = projDir;
+    g_ext_names.clear();
+    g_ext_data_names.clear();
+    for (auto& r : relPaths) ext_add_rel(r);
+    g_ext_valid = !g_ext_names.empty() || !g_ext_data_names.empty();
+    if (g_ext_valid)
+    {
+        gm_log("Save: external rewrite queued for %zu type(s) + %zu included "
+               "file(s)",
+            g_ext_names.size(), g_ext_data_names.size());
+        for (auto& kv : g_ext_names)
+            for (auto& n : kv.second)
+                gm_log("  queued type=%d resource='%s'", kv.first, n.c_str());
+        for (auto& n : g_ext_data_names)
+            gm_log("  queued included file='%s'", n.c_str());
+    }
+    else
+    {
+        // Nothing landed in the queue: either every changed path was an
+        // unrecognized layout, or the change list was empty. Says so instead of
+        // leaving "queued" and "not queued" indistinguishable in the log.
+        gm_log("Save: external rewrite queue is EMPTY (%zu path(s) supplied)",
+            relPaths.size());
+        for (auto& r : relPaths) gm_log("  unmapped path='%S'", r.c_str());
+    }
+}
+
+void gm80_save_clear_external()
+{
+    if (g_ext_valid)
+    {
+        size_t total = 0;
+        for (auto& kv : g_ext_names) total += kv.second.size();
+        gm_log("Save: external rewrite queue cleared (%zu resource(s) + %zu "
+               "included file(s))",
+            total, g_ext_data_names.size());
+    }
+    g_ext_root.clear();
+    g_ext_names.clear();
+    g_ext_data_names.clear();
+    g_ext_valid = false;
+}
+
+static bool forced_resource(int type, const std::string& name)
+{
+    if (!g_ext_valid) return false;
+    auto it = g_ext_names.find(type);
+    if (it == g_ext_names.end()) return false;
+    return it->second.count(ascii_lower(name)) != 0;
+}
+
+// True when the ONLY reason this resource is being written is the external
+// rewrite queue: the whole type is not forced by a structure change and the
+// IDE-side timestamp says it was not edited. Those resources get text-only
+// serialization — re-encoding a sprite's PNG frames or a background's bitmap
+// for a changed .txt would churn binary diffs with no content change.
+//
+// The timestamp check is not redundant with the queue: a resource can be both
+// externally edited and edited in the IDE. When that happens the IDE-side edit
+// may have touched pixels/audio, so writing only the .txt would leave the
+// payload stale relative to it. Timestamp newer than g_last_save = "the IDE
+// touched this since the last save" → full rewrite, payload included.
+static bool forced_text_only(int type, const std::string& name, bool typeChanged,
+    const double* ts, size_t count, size_t i)
+{
+    if (typeChanged) return false;
+    if (!forced_resource(type, name)) return false;
+    if (ts && i < count && ts[i] > g_last_save)
+    {
+        // Externally queued AND edited in the IDE since the last save: the
+        // payload is live again, so this one must be written in full.
+        gm_log("Save: '%s' queued externally but IDE-touched (ts=%.1f>%.1f) — "
+               "full rewrite",
+            name.c_str(), ts[i], g_last_save);
+        return false;
+    }
+    gm_log("Save: '%s' external-only — text-only rewrite", name.c_str());
+    return true;
+}
+
+// Resource serializers that also emit a binary payload (PNG frames / bitmap /
+// audio). Defined far below; declared here so the save loops can pass the
+// text-only flag.
+static void save_sound(void* obj, const std::wstring& outPath, bool textOnly);
+static void save_sprite(void* obj, const std::wstring& outPath, bool textOnly);
+static void save_background(void* obj, const std::wstring& outPath, bool textOnly);
+
+static bool forced_datafile(const std::string& name)
+{
+    if (!g_ext_valid || g_ext_data_names.empty()) return false;
+    return g_ext_data_names.count(ascii_lower(name)) != 0;
+}
+
 static bool remove_dir_recursive(const std::wstring& path)
 {
     WIN32_FIND_DATAW fd;
@@ -932,7 +1112,7 @@ static void save_path(void* obj, const std::wstring& outPath)
 }
 
 // -- Sound --
-static void save_sound(void* obj, const std::wstring& outPath)
+static void save_sound(void* obj, const std::wstring& outPath, bool textOnly)
 {
     // GM80 sound object layout (verified from GM80_Sound_Create 0x5447A0 +
     // SaveSound_Individual 0x544B8C + LoadSound_Individual 0x5449C8, 2026-08-02):
@@ -967,7 +1147,7 @@ static void save_sound(void* obj, const std::wstring& outPath)
     wf(outPath + L".txt", t);
 
     // Write audio data if present
-    if (exists)
+    if (exists && !textOnly)
     {
         // Delphi TMemoryStream layout: [vtable:4][memory:4][size:4][position:4][capacity:4]
         void* mem = *(void**)((uint8_t*)dataObj + 4);
@@ -980,7 +1160,7 @@ static void save_sound(void* obj, const std::wstring& outPath)
 }
 
 // -- Sprite --
-static void save_sprite(void* obj, const std::wstring& outPath)
+static void save_sprite(void* obj, const std::wstring& outPath, bool textOnly)
 {
     CreateDirectoryW(outPath.c_str(), NULL);
 
@@ -1011,7 +1191,7 @@ static void save_sprite(void* obj, const std::wstring& outPath)
 
     // Frames: raw Frame** array at +48 (NOT TList), count from +4
     void** framePtrs = (void**)RP(obj, 48);
-    if (framePtrs && frameCount > 0 && frameCount < 10000)
+    if (!textOnly && framePtrs && frameCount > 0 && frameCount < 10000)
     {
         for (int i = 0; i < frameCount; i++)
         {
@@ -1031,7 +1211,7 @@ static void save_sprite(void* obj, const std::wstring& outPath)
 }
 
 // -- Background --
-static void save_background(void* obj, const std::wstring& outPath)
+static void save_background(void* obj, const std::wstring& outPath, bool textOnly)
 {
     void* frame = RP(obj, 4); // Frame object at +4
     bool exists = false;
@@ -1046,7 +1226,7 @@ static void save_background(void* obj, const std::wstring& outPath)
     }
 
     // Save image
-    if (exists)
+    if (exists && !textOnly)
     {
         if (!save_png(outPath + L".png", pix, fw, fh)) g_save_io_error = true;
     }
@@ -1896,6 +2076,10 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
     SaveJournalScope _journal(path);
     g_save_base = gm_base;
     g_save_io_error = false;
+    // A queued external-rewrite set belongs to one project. Save As / switching
+    // projects must not leak it into another tree.
+    if (g_ext_valid && _wcsicmp(path.c_str(), g_ext_root.c_str()) != 0)
+        gm80_save_clear_external();
     gm80_diag_reset();
     uint8_t* base = (uint8_t*)gm_base;
     gm80_save_progress_report(0);
@@ -2303,7 +2487,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
                 if (name.empty()) continue;
                 std::wstring wname(name.begin(), name.end());
                 index += name + "\n";
-                if (!dataFull && smart && ifTs && ifTs[i] <= g_last_save)
+                if (!dataFull && !forced_datafile(name) && smart && ifTs &&
+                    ifTs[i] <= g_last_save)
                     continue; // smart skip
 
                 bool dataExists = *(uint8_t*)((uint8_t*)f + 12) != 0;
@@ -2390,7 +2575,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(12, 40, (int)(i + 1), (int)scCnt);
                 if (scriptNames[i].empty()) continue;
-                if (!changed[T_SCR] && scrTs && scrTs[i] <= g_last_save)
+                if (!changed[T_SCR] && !forced_resource(T_SCR, scriptNames[i]) &&
+                    scrTs && scrTs[i] <= g_last_save)
                     continue; // smart skip
                 void* scObj = (void*)(uintptr_t)scripts[i];
                 if (!scObj) continue;
@@ -2416,7 +2602,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(40, 42, (int)(i + 1), (int)fCnt);
                 if (fontNames[i].empty()) continue;
-                if (!changed[T_FNT] && fntTs && fntTs[i] <= g_last_save)
+                if (!changed[T_FNT] && !forced_resource(T_FNT, fontNames[i]) &&
+                    fntTs && fntTs[i] <= g_last_save)
                     continue; // smart skip
                 void* fObj = (void*)(uintptr_t)fObjArr[i];
                 if (!fObj) continue;
@@ -2440,7 +2627,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(42, 44, (int)(i + 1), (int)pathCnt);
                 if (pathNames[i].empty()) continue;
-                if (!changed[T_PAT] && patTs && patTs[i] <= g_last_save)
+                if (!changed[T_PAT] && !forced_resource(T_PAT, pathNames[i]) &&
+                    patTs && patTs[i] <= g_last_save)
                     continue; // smart skip
                 void* pObj = (void*)(uintptr_t)pObjArr[i];
                 if (!pObj) continue;
@@ -2467,12 +2655,15 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(44, 47, (int)(i + 1), (int)soundCnt);
                 if (soundNames[i].empty()) continue;
-                if (!changed[T_SND] && sndTs && sndTs[i] <= g_last_save)
+                if (!changed[T_SND] && !forced_resource(T_SND, soundNames[i]) &&
+                    sndTs && sndTs[i] <= g_last_save)
                     continue; // smart skip
                 void* sObj = (void*)(uintptr_t)sndArr[i];
                 if (!sObj) continue;
                 std::wstring wname(soundNames[i].begin(), soundNames[i].end());
-                save_sound(sObj, sub((L"sounds\\" + wname).c_str()));
+                save_sound(sObj, sub((L"sounds\\" + wname).c_str()),
+                    forced_text_only(T_SND, soundNames[i], changed[T_SND],
+                        sndTs, soundNames.size(), i));
             }
         }
     }
@@ -2491,12 +2682,15 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(47, 53, (int)(i + 1), (int)spriteCnt);
                 if (spriteNames[i].empty()) continue;
-                if (!changed[T_SPR] && sprTs && sprTs[i] <= g_last_save)
+                if (!changed[T_SPR] && !forced_resource(T_SPR, spriteNames[i]) &&
+                    sprTs && sprTs[i] <= g_last_save)
                     continue; // smart skip
                 void* spObj = (void*)(uintptr_t)spArr[i];
                 if (!spObj) continue;
                 std::wstring wname(spriteNames[i].begin(), spriteNames[i].end());
-                save_sprite(spObj, sub((L"sprites\\" + wname).c_str()));
+                save_sprite(spObj, sub((L"sprites\\" + wname).c_str()),
+                    forced_text_only(T_SPR, spriteNames[i], changed[T_SPR],
+                        sprTs, spriteNames.size(), i));
             }
         }
     }
@@ -2516,12 +2710,15 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(53, 55, (int)(i + 1), (int)bgCnt);
                 if (bgNames[i].empty()) continue;
-                if (!changed[T_BG] && bgTs && bgTs[i] <= g_last_save)
+                if (!changed[T_BG] && !forced_resource(T_BG, bgNames[i]) &&
+                    bgTs && bgTs[i] <= g_last_save)
                     continue; // smart skip
                 void* bgObj = (void*)(uintptr_t)bgArr[i];
                 if (!bgObj) continue;
                 std::wstring wname(bgNames[i].begin(), bgNames[i].end());
-                save_background(bgObj, sub((L"backgrounds\\" + wname).c_str()));
+                save_background(bgObj, sub((L"backgrounds\\" + wname).c_str()),
+                    forced_text_only(T_BG, bgNames[i], changed[T_BG],
+                        bgTs, bgNames.size(), i));
             }
         }
     }
@@ -2540,7 +2737,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(55, 57, (int)(i + 1), (int)tlCnt);
                 if (tlNames[i].empty()) continue;
-                if (!changed[T_TLN] && tlTs && tlTs[i] <= g_last_save)
+                if (!changed[T_TLN] && !forced_resource(T_TLN, tlNames[i]) &&
+                    tlTs && tlTs[i] <= g_last_save)
                     continue; // smart skip
                 void* tlObj = (void*)(uintptr_t)tlArr[i];
                 if (!tlObj) continue;
@@ -2586,7 +2784,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(59, 74, (int)(i + 1), (int)objectCnt);
                 if (objectNames[i].empty()) continue;
-                if (!changed[T_OBJ] && objTs && objTs[i] <= g_last_save)
+                if (!changed[T_OBJ] && !forced_resource(T_OBJ, objectNames[i]) &&
+                    objTs && objTs[i] <= g_last_save)
                     continue; // smart skip
                 void* oObj = (void*)(uintptr_t)oArr[i];
                 if (!oObj) continue;
@@ -2612,7 +2811,8 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
             {
                 gm80_save_progress_stage(74, 95, (int)(i + 1), (int)roomCnt);
                 if (roomNames[i].empty()) continue;
-                if (!changed[T_ROM] && romTs && romTs[i] <= g_last_save)
+                if (!changed[T_ROM] && !forced_resource(T_ROM, roomNames[i]) &&
+                    romTs && romTs[i] <= g_last_save)
                     continue; // smart skip
                 void* rObj = (void*)(uintptr_t)rArr[i];
                 if (!rObj) continue;
@@ -2657,6 +2857,9 @@ bool gm80_save_to_path(void* gm_base, const std::wstring& path)
     }
     g_last_data_hash = dataHash;
     g_has_last_data = true;
+    // The externally changed resources were re-serialized above; the queue is
+    // spent. (A failed save returned earlier, keeping it for the retry.)
+    gm80_save_clear_external();
     gm_log("SmartSave: LAST_SAVE=%f", g_last_save);
 
     // ==== Stale-resource cleanup (only after a fully successful save) ====

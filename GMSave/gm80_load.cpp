@@ -458,6 +458,10 @@ static void verify_fonts()
     for (size_t i = 0; i < missing.size(); i++)
         listed += "\n" + missing[i];
     gm_log("Font check: missing fonts%s", listed.c_str());
+    for (const std::string& f : missing)
+        gm80_load_report_warn(
+            std::wstring(tr(L"font not installed: ", L"未安装字体：")) +
+            ansi_to_wide(f));
     // Unattended reloads (watcher tick / merge apply / force-sync) log only —
     // a modal box would stall the silent flow (same gate as load_extensions).
     if (g_load_quiet) return;
@@ -1828,6 +1832,13 @@ static void load_extensions(const fs::path& root)
         listed += (i ? ", " : "") + missing[i];
     gm_log("Extensions: %u package(s) not installed: %s", (unsigned)missing.size(),
         listed.c_str());
+    {
+        std::wstring wm = tr(L"extension packages not installed: ",
+                             L"未安装的扩展包：");
+        for (size_t i = 0; i < missing.size(); i++)
+            wm += (i ? L", " : L"") + ansi_to_wide(missing[i]);
+        gm80_load_report_warn(wm);
+    }
     if (g_load_quiet) return;
     std::wstring msg = tr(L"Cannot find the following extension packages:\n\n",
         L"无法找到以下扩展包：\n\n");
@@ -3597,32 +3608,137 @@ static bool gm80_load_project_cpp(void* gm_base, const std::wstring& wpath)
     }
     catch (const std::exception& e)
     {
-        (void)e; // referenced only by the Debug log below; keep Release warning-free
         gm_log("Load: EXCEPTION: %s", e.what());
+        gm80_load_report_error(
+            std::wstring(tr(L"project load raised an exception: ",
+                             L"工程载入抛出异常：")) +
+            ansi_to_wide(e.what()));
         return false;
     }
     catch (...)
     {
         gm_log("Load: UNKNOWN EXCEPTION");
+        gm80_load_report_error(
+            tr(L"project load raised an unknown exception",
+                L"工程载入抛出了未知异常"));
         return false;
     }
 }
 
 // SEH frame must live in its own function: __try cannot coexist with C++
-// objects that require unwinding (C2712).
-bool gm80_load_project(void* gm_base, const std::wstring& wpath)
+// objects that require unwinding (C2712). The report begin/publish calls live
+// in the wrapper below — a std::wstring temporary (or any call outside the
+// __try block) would make MSVC demand unwind tables here and reject the SEH
+// frame. The exception code is handed over through a plain DWORD.
+static DWORD g_load_seh_code = 0;
+
+static bool gm80_load_project_seh(void* gm_base, const std::wstring& wpath)
 {
-    bool ok = false;
+    g_load_seh_code = 0;
     __try
     {
-        ok = gm80_load_project_cpp(gm_base, wpath);
+        return gm80_load_project_cpp(gm_base, wpath);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        gm_log("Load: SEH exception 0x%X", GetExceptionCode());
-        ok = false;
+        g_load_seh_code = GetExceptionCode();
+        gm_log("Load: SEH exception 0x%X", g_load_seh_code);
+        return false;
     }
+}
+
+bool gm80_load_project(void* gm_base, const std::wstring& wpath)
+{
+    // Publish the outcome (warnings + fatal error) for the external agent even
+    // when the load aborts early; the report is the only machine-readable
+    // channel besides the %TEMP% log.
+    gm80_load_report_begin();
+    bool ok = gm80_load_project_seh(gm_base, wpath);
+    if (!ok && g_load_seh_code)
+    {
+        wchar_t buf[160];
+        _snwprintf(buf, 160,
+            tr(L"project load crashed (SEH 0x%08X)", L"工程载入崩溃（SEH 0x%08X）"),
+            g_load_seh_code);
+        buf[159] = 0;
+        gm80_load_report_error(buf);
+    }
+    gm80_load_report_publish(ok);
     return ok;
+}
+
+// Reload preflight. Mirrors the three deterministic failure points of
+// gm80_load_project_inner and nothing else: everything format-related is
+// tolerated by the loader (bad numbers default, missing fields default, unknown
+// keys ignored), so re-implementing a full parse here would only duplicate it.
+// Read-only: never touches GM's memory.
+bool gm80_preflight_load(const std::wstring& projDir, std::wstring& error)
+{
+    fs::path root(projDir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec))
+    {
+        error = tr(L"project folder not found", L"工程目录不存在");
+        return false;
+    }
+
+    bool metaCandidate = false;
+    bool metaRead = false;
+    uint32_t version = 1;
+    try
+    {
+        for (auto& entry : fs::directory_iterator(root))
+        {
+            std::string fname = entry.path().filename().string();
+            std::string ext = entry.path().extension().string();
+            if (ext != ".gm80" && fname.find(".gm80") == std::string::npos)
+                continue;
+            metaCandidate = true;
+            std::string meta = read_text_file(entry.path());
+            if (meta.empty()) continue; // try the next candidate, like the loader
+            metaRead = true;
+            parse_kv(meta,
+                [&](const std::string& k, const std::string& v)
+                {
+                    if (k == "gm80_version") version = (uint32_t)p_u32(v);
+                });
+            break;
+        }
+    }
+    catch (const std::exception&)
+    {
+        error = tr(L"the project folder could not be read",
+            L"无法读取工程目录");
+        return false;
+    }
+    if (metaCandidate && !metaRead)
+    {
+        error = tr(L"the project's .gm80 metadata file exists but could not be "
+                   L"read",
+            L"工程的 .gm80 元数据文件存在但无法读取");
+        return false;
+    }
+    if (version > GM80_VERSION)
+    {
+        wchar_t buf[256];
+        _snwprintf(buf, 256,
+            tr(L"this project was saved with a newer version of GMSave (file "
+               L"version %u, this build supports %u)",
+                L"此工程由更新版本的 GMSave 保存（文件版本 %u，当前版本支持 %u）"),
+            version, (uint32_t)GM80_VERSION);
+        buf[255] = 0;
+        error = buf;
+        return false;
+    }
+    return true;
+}
+
+void gm80_set_project_path(const std::string& ansiPath)
+{
+    // Same target and same write path as step 18 of the loader: the global holds
+    // the metadata FILE path, not the folder.
+    write_glob_str(0x1EA27C, ansiPath);
+    gm_log("GM80_ProjectPath set to '%s' (reload)", ansiPath.c_str());
 }
 
 static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
@@ -3719,6 +3835,10 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     if (!metaRead && !metaFile.empty())
     {
         gm_log("Load: ABORT — metadata file exists but is unreadable");
+        gm80_load_report_error(
+            tr(L"The project's .gm80 metadata file exists but could not be "
+               L"read; the project was NOT loaded.",
+                L"工程的 .gm80 元数据文件存在但无法读取；工程未载入。"));
         if (gm80_ui_quiet())
         {
             gm_log("Load: metadata unreadable (UI suppressed)");
@@ -3739,6 +3859,18 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     // misread it (gm82save parity: rejects a newer gm82_version).
     if (fileVersion > GM80_VERSION)
     {
+        {
+            wchar_t buf[256];
+            _snwprintf(buf, 256,
+                tr(L"This project was saved with a newer version of GMSave "
+                   L"(file version %u, this build supports %u); update GMSave "
+                   L"to open it.",
+                    L"此工程由更新版本的 GMSave 保存（文件版本 %u，当前版本支持 %u）；"
+                    L"请更新 GMSave 后再打开。"),
+                fileVersion, (uint32_t)GM80_VERSION);
+            buf[255] = 0;
+            gm80_load_report_error(buf);
+        }
         if (gm80_ui_quiet())
         {
             gm_log("Load: file version %u > supported %u (UI suppressed)",
@@ -3953,6 +4085,9 @@ static bool gm80_load_project_inner(void* gm_base, const std::wstring& wpath)
     { GmPerfSpan _pf("load.fonts_check"); verify_fonts(); }
 
     // 14c. Diagnostics: broken asset references collected during the load.
+    // Mirror them into the machine-readable report before the (possibly
+    // suppressed) modal summary.
+    for (auto& w : gm80_diag_items()) gm80_load_report_warn(w);
     gm80_diag_show();
 
     // 15. Clear all updated flags

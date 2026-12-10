@@ -34,6 +34,11 @@ bool gm80_diag_any()
     return !g_diag.empty();
 }
 
+const std::vector<std::wstring>& gm80_diag_items()
+{
+    return g_diag;
+}
+
 void gm80_diag_show()
 {
     if (g_diag.empty()) return;
