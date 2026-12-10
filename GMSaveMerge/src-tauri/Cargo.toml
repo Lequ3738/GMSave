@@ -8,6 +8,10 @@ edition = "2021"
 name = "gmsave_merge_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[[bin]]
+name = "GMSaveMerge"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
